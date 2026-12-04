@@ -210,6 +210,8 @@ private:
 	bool _finished = false;
 	bool _loop = false;
 	float _volume = 1.0f;
+	std::chrono::steady_clock::time_point _lastStateLog;
+	std::chrono::steady_clock::time_point _endWaitSince; // when the picture was over but the end was not yet reached
 	bool _audioClockDone = false;      // the audio has played out: the system clock takes over
 	int64_t _sysBaseHns = 0;
 	std::chrono::steady_clock::time_point _sysStart;

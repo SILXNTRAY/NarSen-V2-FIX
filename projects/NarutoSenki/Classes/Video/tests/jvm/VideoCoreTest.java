@@ -1,5 +1,6 @@
 import android.graphics.SurfaceTexture;
 import android.media.AudioTrack;
+import android.media.MediaCodec;
 import android.media.MediaCodecList;
 import android.view.Surface;
 import com.proj.narsen.video.VideoPlayerCore;
@@ -228,6 +229,74 @@ public class VideoCoreTest
 		bad.close();
 	}
 
+
+	/**
+	 * A hardware decoder in static buffer mode (OMX.hisi on Kirin phones: "setPortMode on output to
+	 * DynamicANWBuffer failed") has very few output buffers. The player must not need to hold
+	 * pictures back to find the one at a seek target, or the decoder starves and nothing shows.
+	 */
+	static void testScarceOutputBuffers(int limit)
+	{
+		section("a decoder with only " + limit + " output buffer(s)");
+		MediaCodec.videoOutputLimit = limit;
+		try
+		{
+			final Player p = playing("duration=3000000");
+			check(waitFor(new Condition() { public boolean ok() { return latchedUs(0); } }, 2500), "frame 0 is latched");
+			p.start();
+			check(waitFor(new Condition() { public boolean ok() { return p.position() > 800000; } }, 2500), "it plays");
+			check(waitFor(new Condition() { public boolean ok() { return lastLatchedUs() >= 600000; } }, 1000), "pictures keep arriving");
+
+			p.seek(1500000, 4);
+			check(waitFor(new Condition() { public boolean ok() { return p.count(VideoPlayerCore.EVENT_SEEK_DONE) == 1; } }, 2500), "a seek completes");
+			check(waitFor(new Condition() { public boolean ok() { return lastLatchedUs() >= framePts(45); } }, 1000), "and shows the frame at the target");
+			p.close();
+		}
+		finally
+		{
+			MediaCodec.videoOutputLimit = 4;
+		}
+	}
+
+
+	/** A hardware decoder that hangs inside a call must be replaced by a software one, and must never hang closing. */
+	static void testHungDecoder()
+	{
+		section("a hardware decoder that hangs");
+		MediaCodec.hangHardware = true;
+		try
+		{
+			final Player p = playing("duration=3000000");
+			check(waitFor(new Condition() { public boolean ok() { return latchedUs(0); } }, 9000), "the software decoder takes over and frame 0 is latched");
+			p.start();
+			check(waitFor(new Condition() { public boolean ok() { return p.position() > 800000; } }, 2500), "it plays");
+			long t0 = System.currentTimeMillis();
+			p.close();
+			check(System.currentTimeMillis() - t0 < 1500, "and it closes");
+		}
+		finally
+		{
+			MediaCodec.hangHardware = false;
+		}
+
+		section("closing while the decoder is stuck");
+		MediaCodec.hangHardware = true;
+		MediaCodec.hangSoftware = true;
+		try
+		{
+			final Player p = playing("duration=3000000");
+			sleep(500);
+			long t0 = System.currentTimeMillis();
+			p.close();
+			check(System.currentTimeMillis() - t0 < 4000, "close() returns instead of waiting for the decoder (" + (System.currentTimeMillis() - t0) + " ms)");
+		}
+		finally
+		{
+			MediaCodec.hangHardware = false;
+			MediaCodec.hangSoftware = false;
+		}
+	}
+
 	static void testInitialFrame()
 	{
 		section("the first frame shows without playing");
@@ -407,6 +476,44 @@ public class VideoCoreTest
 		p.close();
 	}
 
+
+	static void testSoundThatNeverDrains()
+	{
+		section("the end when the sound never looks played out");
+		AudioTrack.headStopsShort = true;
+		try
+		{
+			final Player p = playing("duration=3000000");
+			waitFor(new Condition() { public boolean ok() { return latchedUs(0); } }, 1500);
+			p.seek(2300000, 5);
+			waitFor(new Condition() { public boolean ok() { return p.count(VideoPlayerCore.EVENT_SEEK_DONE) == 1; } }, 2000);
+			long t0 = System.nanoTime();
+			p.start();
+			check(waitFor(new Condition() { public boolean ok() { return p.count(VideoPlayerCore.EVENT_FINISHED) == 1; } }, 5000), "Finished still arrives");
+			long took = (System.nanoTime() - t0) / 1000000;
+			check(took > 2200 && took < 3600, "after the picture's end plus the grace: " + took + " ms");
+			sleep(300);
+			check(p.count(VideoPlayerCore.EVENT_FINISHED) == 1, "only once");
+			p.close();
+		}
+		finally
+		{
+			AudioTrack.headStopsShort = false;
+		}
+	}
+
+
+	static void testDurationShorterThanPicture()
+	{
+		section("a container that reports a duration shorter than its picture");
+		final Player p = playing("duration=3000000;adur=2900000;reported=2900000");
+		waitFor(new Condition() { public boolean ok() { return latchedUs(0); } }, 1500);
+		p.start();
+		check(waitFor(new Condition() { public boolean ok() { return p.count(VideoPlayerCore.EVENT_FINISHED) == 1; } }, 6000), "Finished arrives");
+		check(p.core.getPositionUs() == 2900000, "the reported position stays within the duration: " + p.core.getPositionUs());
+		p.close();
+	}
+
 	static void testLoop()
 	{
 		section("looping");
@@ -539,6 +646,11 @@ public class VideoCoreTest
 		long start = System.currentTimeMillis();
 		testOpen();
 		testInitialFrame();
+		testScarceOutputBuffers(1);
+		testScarceOutputBuffers(2);
+		testHungDecoder();
+		testSoundThatNeverDrains();
+		testDurationShorterThanPicture();
 		testPlaybackAndSync();
 		testPlaybackWithoutTimestamps();
 		testSeekAccuracy(false);

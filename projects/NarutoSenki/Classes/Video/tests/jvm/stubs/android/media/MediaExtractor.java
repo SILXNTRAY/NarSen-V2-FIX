@@ -15,7 +15,7 @@ public class MediaExtractor {
 	public static final int SEEK_TO_PREVIOUS_SYNC = 0;
 	static final int AUDIO_RATE = 48000, AUDIO_UNIT = 1024;
 
-	long durationUs = 3000000, audioDurationUs = 3000000, audioStartUs = 0, videoStartUs = 0, audioSeekDelayMs = 0, videoSeekDelayMs = 0;
+	long reportedUs = -1, durationUs = 3000000, audioDurationUs = 3000000, audioStartUs = 0, videoStartUs = 0, audioSeekDelayMs = 0, videoSeekDelayMs = 0;
 	int vfps = 30, key = 30;
 	boolean hasAudio = true, hasVideo = true;
 	private int selected = -1;
@@ -30,6 +30,7 @@ public class MediaExtractor {
 			long v = Long.parseLong(kv[1]);
 			switch (kv[0]) {
 			case "duration": durationUs = v; break;
+			case "reported": reportedUs = v; break;
 			case "adur": audioDurationUs = v; break;
 			case "vfps": vfps = (int) v; break;
 			case "key": key = (int) v; break;
@@ -59,7 +60,7 @@ public class MediaExtractor {
 		MediaFormat f = new MediaFormat();
 		if (isVideoTrack(i)) {
 			f.setString(MediaFormat.KEY_MIME, "video/avc"); f.setInteger(MediaFormat.KEY_WIDTH, 320); f.setInteger(MediaFormat.KEY_HEIGHT, 180);
-			f.setLong(MediaFormat.KEY_DURATION, durationUs); f.setInteger(MediaFormat.KEY_FRAME_RATE, vfps);
+			f.setLong(MediaFormat.KEY_DURATION, reportedUs >= 0 ? reportedUs : durationUs); f.setInteger(MediaFormat.KEY_FRAME_RATE, vfps);
 		} else {
 			f.setString(MediaFormat.KEY_MIME, "audio/mp4a-latm"); f.setInteger(MediaFormat.KEY_CHANNEL_COUNT, 2);
 			f.setInteger(MediaFormat.KEY_SAMPLE_RATE, AUDIO_RATE); f.setLong(MediaFormat.KEY_DURATION, audioDurationUs);

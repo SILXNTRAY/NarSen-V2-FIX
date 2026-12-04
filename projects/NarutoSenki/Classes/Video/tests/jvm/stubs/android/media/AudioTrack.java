@@ -57,7 +57,10 @@ public class AudioTrack {
 	public void setVolume(float v) {}
 	public synchronized void release() { released = true; }
 
-	public synchronized int getPlaybackHeadPosition() { update(); return (int) played; }
+	/** A device whose playback head stops a few frames short of what was written (so the sound never looks played out). */
+	public static volatile boolean headStopsShort;
+
+	public synchronized int getPlaybackHeadPosition() { update(); return (int) (headStopsShort ? Math.max(0, played - 64) : played); }
 	public synchronized boolean getTimestamp(AudioTimestamp ts) {
 		if (!timestampSupported || playState != PLAYSTATE_PLAYING) return false;
 		update(); ts.framePosition = played; ts.nanoTime = lastUpdateNs; return true;

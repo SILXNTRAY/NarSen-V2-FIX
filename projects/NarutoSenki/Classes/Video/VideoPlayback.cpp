@@ -51,6 +51,7 @@ bool VideoPlayback::init(std::unique_ptr<IVideoBackend> backend, const VideoSour
 	_backend = std::move(backend);
 	_info = info;
 	_state = State::Ready;
+	CCLOG("CCVideoSprite: opened %dx%d, %lld ms, sound %d", info.width, info.height, (long long)info.durationMs, (int)info.hasAudio);
 	return true;
 }
 
@@ -88,6 +89,7 @@ void VideoPlayback::play()
 	{
 	case State::Ready:
 	case State::Finished:
+		CCLOG("CCVideoSprite: play (suspend mask %d)", (int)_suspendMask);
 		_state = State::Playing;
 		_backend->start(); // from the current position, or from 0 after the end
 		_backendRunning = true;
@@ -234,12 +236,16 @@ void VideoPlayback::handleEvent(const VideoEvent &event)
 	case VideoEventType::Finished:
 	{
 		if (_state != State::Playing && _state != State::Paused)
+		{
+			CCLOG("CCVideoSprite: the video ended, but it is not playing (state %d), so nothing is reported", (int)_state);
 			return;
+		}
 
 		_state = State::Finished;
 		_backendRunning = false;
 		_seeking = false;
 		auto callback = _onFinished ? *_onFinished : std::function<void()>();
+		CCLOG("CCVideoSprite: the video ended, finished handler set: %d", (int)(bool)callback);
 		if (callback)
 			callback();
 		break;

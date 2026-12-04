@@ -285,6 +285,42 @@ static void testFinishAndRestart()
 	p->close();
 }
 
+
+static void testSoundThatNeverDrains()
+{
+	section("the end when the sound never reports it has played out");
+	g_audioNeverDrains = true;
+	auto p = playing(Spec{}, "nodrain");
+	waitFor([&]() { return shownFrame(0); }, 1500);
+	p->seek(2300, 5);
+	waitFor([&]() { return p->count(VideoEventType::SeekDone) == 1; }, 2000);
+	auto t0 = std::chrono::steady_clock::now();
+	p->start();
+	check(waitFor([&]() { return p->count(VideoEventType::Finished) == 1; }, 5000), "Finished still arrives");
+	int64_t took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+	check(took > 2200 && took < 3600, "after the picture's end plus the grace: " + num(took) + " ms");
+	sleepMs(300);
+	check(p->count(VideoEventType::Finished) == 1, "only once");
+	p->close();
+	g_audioNeverDrains = false;
+}
+
+
+static void testDurationShorterThanPicture()
+{
+	section("a container that reports a duration shorter than its picture");
+	Spec s;
+	s.durationHns = 3 * HNS;
+	s.audioDurationHns = 2900 * 10000;
+	s.reportedDurationHns = 2900 * 10000;
+	auto p = playing(s, "shortduration");
+	waitFor([&]() { return shownFrame(0); }, 1500);
+	p->start();
+	check(waitFor([&]() { return p->count(VideoEventType::Finished) == 1; }, 6000), "Finished arrives");
+	check(p->positionMs() == 2900, "the reported position stays within the duration: " + num(p->positionMs()));
+	p->close();
+}
+
 static void testLoop()
 {
 	section("looping");
@@ -405,6 +441,8 @@ int main()
 	testFinishAndRestart();
 	testLoop();
 	testSeekToEnd();
+	testSoundThatNeverDrains();
+	testDurationShorterThanPicture();
 	testNoAudio();
 	testShortAudio();
 	testContextLoss();

@@ -25,6 +25,7 @@
 // ------------------------------------------------------------------ GL stubs
 static std::mutex g_glMutex;
 static std::vector<int64_t> g_uploaded;       // frame index of every upload (first 4 bytes of the picture)
+static std::atomic<bool> g_audioNeverDrains(false); // a device that never reports its last buffer as played
 static std::atomic<int> g_fullUploads(0);     // glTexImage2D: creating or restoring the texture
 static int g_nextTexture = 1;
 static int g_maxTextureSize = 4096;
@@ -70,6 +71,7 @@ static const int kRate = 48000, kUnit = 1024;
 struct Spec
 {
 	int64_t durationHns = 3 * HNS, audioDurationHns = -1, audioStartHns = 0, videoStartHns = 0;
+	int64_t reportedDurationHns = -1; // what the container says, when that is not the real length
 	int fps = 30, key = 30;
 	bool audio = true;
 	int64_t audioSeekDelayMs = 0, videoSeekDelayMs = 0;
@@ -172,7 +174,7 @@ public:
 	void pause() override { std::lock_guard<std::mutex> l(_m); update(); _playing = false; }
 	void setVolume(float) override {}
 	int64_t positionHns() override { std::lock_guard<std::mutex> l(_m); update(); return _base + _played * HNS / kRate; }
-	bool isDrained() override { std::lock_guard<std::mutex> l(_m); update(); return _chunks.empty(); }
+	bool isDrained() override { std::lock_guard<std::mutex> l(_m); update(); return !g_audioNeverDrains && _chunks.empty(); }
 private:
 	void update()
 	{
@@ -210,7 +212,7 @@ public:
 		Spec s = g_nextSpec;
 		Config config;
 		config.width = s.width; config.height = s.height;
-		config.durationHns = s.durationHns; config.frameDurationHns = HNS / s.fps;
+		config.durationHns = s.reportedDurationHns >= 0 ? s.reportedDurationHns : s.durationHns; config.frameDurationHns = HNS / s.fps;
 		config.hasAudio = s.audio; config.audioChannels = 2; config.audioRate = kRate;
 		return begin(std::unique_ptr<IPipelineSource>(new FakeSource(s)), s.audio ? std::unique_ptr<IPipelineAudio>(new FakeAudio()) : nullptr, config, info, error);
 	}

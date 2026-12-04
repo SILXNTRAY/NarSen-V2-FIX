@@ -8,6 +8,7 @@ namespace
 {
 	const int64_t kHnsPerMs = 10000;
 	const int64_t kPresentLeadHns = 50000; // a frame is shown up to 5 ms before its time
+	const int64_t kEndGraceMs = 2000;      // how long the sound may hold up the end once the picture is over
 }
 
 PipelineBackend::PipelineBackend()
@@ -526,14 +527,19 @@ int64_t PipelineBackend::positionHns() const
 	else
 		position = systemPositionHns();
 
-	if (_durationHns > 0)
-		position = (std::min)(position, _durationHns);
+	// Not limited to the duration: the container's duration can be shorter than the picture
+	// (Media Foundation reports 5526 ms for a file whose last frame ends at 5633 ms). A clock
+	// that stopped at the duration would never reach those frames, so they would never show
+	// and the end would never come. getPositionMs() is what keeps within the duration.
 	return (std::max)(position, (int64_t)0);
 }
 
 int64_t PipelineBackend::getPositionMs() const
 {
-	return positionHns() / kHnsPerMs;
+	int64_t position = positionHns();
+	if (_durationHns > 0)
+		position = (std::min)(position, _durationHns);
+	return position / kHnsPerMs;
 }
 
 // The clocks run while the user wants to play and no seek is in progress.
@@ -733,8 +739,23 @@ bool PipelineBackend::uploadFrame()
 	{
 		std::lock_guard<std::mutex> lock(_mutex);
 
+		// Diagnostics: once a second while the video runs, where it stands.
+		if (_running)
+		{
+			const auto nowLog = std::chrono::steady_clock::now();
+			if (nowLog - _lastStateLog > std::chrono::seconds(1))
+			{
+				_lastStateLog = nowLog;
+				CCLOG("PipelineBackend: at %lld ms, picture ends %lld ms, video eos %d, %d frames queued, sound %d (eos %d, clock done %d), seek pending %d, finished %d",
+					(long long)(positionHns() / 10000), (long long)(_lastVideoEndHns / 10000), (int)_videoEos, (int)_frames.size(),
+					(int)_hasAudio, (int)_audioEos, (int)_audioClockDone, (int)_seekPending, (int)_finished);
+			}
+		}
+
 		if (_seekPending)
 		{
+			_endWaitSince = {};
+
 			// Both decoders have reached the target: show its picture and let time run.
 			if (_seekVideoDone && _seekAudioDone)
 			{
@@ -771,13 +792,46 @@ bool PipelineBackend::uploadFrame()
 					audioDrained = true;
 
 				const bool audioDone = !_hasAudio || _audioClockDone || audioDrained;
-				if (_videoEos && _frames.empty() && audioDone && clock >= _lastVideoEndHns)
+				const bool pictureOver = _videoEos && _frames.empty();
+				bool ended = pictureOver && audioDone && clock >= _lastVideoEndHns;
+
+				// Safety net: the end must not depend on the sound alone. An audio device that never
+				// reports its last buffer as played (or a clock that stops short of the picture's
+				// end) would leave the video on its last frame for ever, and nothing waiting for
+				// the Finished event would ever go on. Once the picture is over and the time that
+				// is left has passed, plus a grace for the sound, the video ends anyway.
+				if (!pictureOver)
 				{
+					_endWaitSince = {};
+				}
+				else if (!ended)
+				{
+					const auto now = std::chrono::steady_clock::now();
+					if (_endWaitSince == std::chrono::steady_clock::time_point())
+						_endWaitSince = now;
+
+					const int64_t leftMs = (std::max)((int64_t)0, _lastVideoEndHns - clock) / 10000;
+					const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - _endWaitSince).count();
+					if (waitedMs > leftMs + kEndGraceMs)
+					{
+						CCLOG("PipelineBackend: the picture is over but the sound is not (audio eos %d, drained %d, clock done %d, clock %lld hns, picture ends %lld hns): ending anyway",
+							(int)_audioEos, (int)audioDrained, (int)_audioClockDone, (long long)clock, (long long)_lastVideoEndHns);
+						ended = true;
+					}
+				}
+
+				if (ended)
+				{
+					_endWaitSince = {};
 					if (_loop)
 						loopNow = true;
 					else
 						finishNow = true;
 				}
+			}
+			else
+			{
+				_endWaitSince = {};
 			}
 		}
 	}
@@ -797,6 +851,7 @@ bool PipelineBackend::uploadFrame()
 
 	if (finishNow)
 	{
+		CCLOG("PipelineBackend: finished at %lld hns", (long long)positionHns());
 		_finished = true;
 		_running = false;
 		applyRunning();

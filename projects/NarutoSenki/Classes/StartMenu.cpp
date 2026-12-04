@@ -661,21 +661,17 @@ void StartMenu::scrollMenu(int posY)
 
 void StartMenu::keyBackClicked()
 {
-#if CC_TARGET_PLATFORM == CC_PLATFORM_ANDROID
+	exitGame();
+}
 
-	// JniMethodInfo minfo;
-	// bool isHave = JniHelper::getStaticMethodInfo(minfo, "net/zakume/game/DialogUtils", "showTipDialog", "(Ljava/lang/String;Ljava/lang/String;)V");
-
-	// if (isHave)
-	// {
-	// 	jstring jTitle = minfo.env->NewStringUTF("Exit Game");
-	// 	jstring jMsg = minfo.env->NewStringUTF("Do you really want to exit?");
-	// 	minfo.env->CallStaticVoidMethod(minfo.classID, minfo.methodID, jTitle, jMsg);
-	// 	minfo.env->DeleteLocalRef(jTitle);
-	// 	minfo.env->DeleteLocalRef(jMsg);
-	// }
-#else
+// Director::end() purges the director on the next frame. On Android that ends the process
+// (CCEGLView::end() -> terminateProcessJNI()); the desktop builds have to leave themselves.
+// This used to do nothing on Android (the exit dialog it was waiting for was never written),
+// which is why the exit button seemed dead there.
+void StartMenu::exitGame()
+{
 	Director::sharedDirector()->end();
+#if CC_TARGET_PLATFORM != CC_PLATFORM_ANDROID
 	exit(0);
 #endif
 }
@@ -687,5 +683,5 @@ void StartMenu::setCheats(int cheats)
 
 void StartMenu::onExitCallBack()
 {
-	keyBackClicked();
+	exitGame();
 }

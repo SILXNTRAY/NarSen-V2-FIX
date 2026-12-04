@@ -18,6 +18,15 @@ public final class MediaCodec {
 	public static final class BufferInfo { public int offset, size, flags; public long presentationTimeUs; }
 
 	private static final int INPUTS = 4, OUTPUTS = 4;
+
+	/** How many output buffers a video decoder may have in flight (a hardware decoder in static buffer mode has few). */
+	public static volatile int videoOutputLimit = OUTPUTS;
+
+	/** Video decoders made by createDecoderByType (the default, "hardware" one) hang in dequeueOutputBuffer until released. */
+	public static volatile boolean hangHardware;
+	/** The same for the ones made by createByCodecName (the software ones). */
+	public static volatile boolean hangSoftware;
+	private boolean hung;
 	private final String mime;
 	private final boolean video;
 	private MediaFormat format;
@@ -38,14 +47,14 @@ public final class MediaCodec {
 		for (int i = 0; i < INPUTS; ++i) inputs[i] = ByteBuffer.allocate(64).order(ByteOrder.nativeOrder());
 		for (int i = 0; i < OUTPUTS; ++i) outputs[i] = ByteBuffer.allocate(video ? 16 : 4096).order(ByteOrder.LITTLE_ENDIAN);
 	}
-	public static MediaCodec createDecoderByType(String mime) { return new MediaCodec(mime); }
-	public static MediaCodec createByCodecName(String name) { return new MediaCodec("video/avc"); }
+	public static MediaCodec createDecoderByType(String mime) { MediaCodec c = new MediaCodec(mime); c.hung = c.video && hangHardware; return c; }
+	public static MediaCodec createByCodecName(String name) { MediaCodec c = new MediaCodec("video/avc"); c.hung = hangSoftware; return c; }
 	public String getName() { return "fake.decoder"; }
 
 	public void configure(MediaFormat f, Surface s, Object crypto, int flags) { format = f; surface = s; }
 	public synchronized void start() { formatChange = !video; }
 	public synchronized void stop() {}
-	public synchronized void release() { released = true; }
+	public synchronized void release() { released = true; notifyAll(); }
 
 	public synchronized void flush() {
 		ready.clear(); pending.clear();
@@ -69,7 +78,8 @@ public final class MediaCodec {
 	private void decode() {
 		while (!pending.isEmpty()) {
 			int slot = -1;
-			for (int i = 0; i < OUTPUTS; ++i) if (!outputUsed[i]) { slot = i; break; }
+			int limit = video ? videoOutputLimit : OUTPUTS;
+			for (int i = 0; i < limit; ++i) if (!outputUsed[i]) { slot = i; break; }
 			if (slot < 0) return;
 			long[] in = pending.poll();
 			outputUsed[slot] = true;
@@ -89,6 +99,12 @@ public final class MediaCodec {
 	}
 
 	public int dequeueOutputBuffer(BufferInfo info, long timeoutUs) {
+		if (hung) {
+			synchronized (this) {
+				try { while (!released) wait(); } catch (InterruptedException ignored) {}
+			}
+			throw new IllegalStateException("released while stuck");
+		}
 		synchronized (this) {
 			if (formatChange) { formatChange = false; return INFO_OUTPUT_FORMAT_CHANGED; }
 			Integer slot = ready.poll();

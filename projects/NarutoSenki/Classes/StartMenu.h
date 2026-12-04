@@ -83,6 +83,7 @@ public:
 	CCLabelTTF *noticeLabel;
 
 	void keyBackClicked();
+	void exitGame();
 
 	void setCheats(int cheats);
 

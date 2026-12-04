@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class VideoPlayerCore
 {
 	private static final String TAG = "VideoPlayerCore";
+	private static final long END_GRACE_MS = 2000; // how long the sound may hold up the end once the picture is over
 
 	public static final int EVENT_NONE = 0;
 	public static final int EVENT_FINISHED = 1;
@@ -55,6 +56,7 @@ public final class VideoPlayerCore
 	private int width;
 	private int height;
 	private long durationUs;
+	private long endWaitSinceNs;       // when the picture was over but the end was not yet reached, or 0
 	private boolean hasAudio;
 
 	// ---- GL objects
@@ -501,14 +503,18 @@ public final class VideoPlayerCore
 		else
 			position = systemPositionUs();
 
-		if (durationUs > 0)
-			position = Math.min(position, durationUs);
+		// Not limited to the duration: the container's duration can be shorter than the picture.
+		// A clock that stopped at the duration would never reach the last frames, so they would
+		// never show and the end would never come. getPositionUs() keeps within the duration.
 		return Math.max(position, 0);
 	}
 
 	public long getPositionUs()
 	{
-		return clockUs();
+		long position = clockUs();
+		if (durationUs > 0)
+			position = Math.min(position, durationUs);
+		return position;
 	}
 
 	/** Time is passing: playing, and no seek in progress. Also called by the video thread. */
@@ -643,7 +649,10 @@ public final class VideoPlayerCore
 	private void checkEnd()
 	{
 		if (!running || finished || seekPending || closed)
+		{
+			endWaitSinceNs = 0;
 			return;
+		}
 
 		boolean videoDone;
 		boolean audioEnded;
@@ -663,8 +672,35 @@ public final class VideoPlayerCore
 		}
 
 		boolean audioDone = audio == null || audioClockDone;
-		if (!videoDone || !audioDone || clockUs() < lastVideoEndUs)
+		boolean ended = videoDone && audioDone && clockUs() >= lastVideoEndUs;
+
+		// Safety net: the end must not depend on the sound alone. An audio track that never
+		// reports its last frames as played (or a clock that stops short of the picture's end)
+		// would leave the video on its last frame for ever, and nothing waiting for the finished
+		// event would ever go on. Once the picture is over and the time that is left has passed,
+		// plus a grace for the sound, the video ends anyway.
+		if (!videoDone)
+		{
+			endWaitSinceNs = 0;
+		}
+		else if (!ended)
+		{
+			long now = System.nanoTime();
+			if (endWaitSinceNs == 0)
+				endWaitSinceNs = now;
+
+			long leftMs = Math.max(0L, lastVideoEndUs - clockUs()) / 1000L;
+			if ((now - endWaitSinceNs) / 1000000L > leftMs + END_GRACE_MS)
+			{
+				Log.e(TAG, "the picture is over but the sound is not (audio eos " + audioEnded + ", clock done "
+					+ audioClockDone + ", clock " + clockUs() / 1000L + " ms, picture ends " + lastVideoEndUs / 1000L + " ms): ending anyway");
+				ended = true;
+			}
+		}
+
+		if (!ended)
 			return;
+		endWaitSinceNs = 0;
 
 		if (loop)
 		{
@@ -672,6 +708,7 @@ public final class VideoPlayerCore
 			return;
 		}
 
+		Log.e(TAG, "video finished at " + clockUs() / 1000L + " ms of " + durationUs / 1000L + " ms");
 		finished = true;
 		running = false;
 		applyRunning();
@@ -872,6 +909,14 @@ public final class VideoPlayerCore
 
 	private void release()
 	{
+		try
+		{
+			Log.e(TAG, "closing at " + clockUs() / 1000L + " ms of " + durationUs / 1000L + " ms, finished: " + finished);
+		}
+		catch (Exception ignored)
+		{
+		}
+
 		synchronized (lock)
 		{
 			closed = true;

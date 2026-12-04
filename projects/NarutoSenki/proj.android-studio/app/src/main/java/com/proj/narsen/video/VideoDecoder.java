@@ -18,10 +18,12 @@ import java.nio.ByteBuffer;
  * when the player's clock (the audio position) has reached its time, and dropped if it is
  * more than a frame late. The GL thread only has to latch what arrives.
  *
- * Seeking is frame-accurate: seek the extractor to the sync frame before the target,
- * flush, decode forward, and render the last frame whose time is not after the target.
- * That needs one frame of look-ahead (the "candidate"), because only the next frame's time
- * tells that the candidate is the one on screen at the target.
+ * Seeking is frame-accurate: seek the extractor to the sync frame before the target, read
+ * the sample times from there to find which frame is on screen at the target (the last one
+ * that does not start after it), flush, decode forward, drop everything before that frame
+ * and render it. The time is known up front so that no decoded picture has to be held back
+ * to look ahead: a hardware decoder with few output buffers (OMX.hisi on Kirin phones, in
+ * static buffer mode) starves if the player keeps one, and then no picture ever shows.
  */
 final class VideoDecoder implements Runnable
 {
@@ -44,14 +46,25 @@ final class VideoDecoder implements Runnable
 	private final long frameDurationUs;
 
 	private Surface surface;
-	private MediaCodec codec;
+	private volatile MediaCodec codec;
 	private boolean triedSoftware;
 	private long decoderStartedNs;
 	private int outputFrames;      // pictures the decoder produced
 	private int renderedFrames;    // pictures sent to the surface
 	private long firstRenderNs;
 	private Thread thread;
+	private Thread watchdog;
 	private volatile boolean stop;
+
+	// Some hardware decoders hang inside a call (a flush racing the output format change, say)
+	// instead of failing. The decoder thread marks the codec and extractor calls it is in, and a
+	// watchdog thread replaces a decoder that has been stuck in one for too long.
+	private static final long HANG_LIMIT_NS = 3000000000L;
+	private static final long JOIN_LIMIT_MS = 2000;
+	private volatile long nativeSinceNs;   // 0 when the decoder thread is not in such a call
+	private volatile String phase = "idle";
+	private volatile boolean recovering;   // the watchdog released a stuck codec: start a new one
+	private int queuedInputs;              // inputs queued since the codec was started or flushed
 
 	VideoDecoder(VideoPlayerCore core, MediaExtractor extractor, MediaFormat format)
 	{
@@ -109,6 +122,17 @@ final class VideoDecoder implements Runnable
 		decoderStartedNs = System.nanoTime();
 		thread = new Thread(this, "VideoDecoder");
 		thread.start();
+
+		watchdog = new Thread(new Runnable()
+		{
+			@Override
+			public void run()
+			{
+				watch();
+			}
+		}, "VideoDecoderWatchdog");
+		watchdog.setDaemon(true);
+		watchdog.start();
 		return null;
 	}
 
@@ -192,20 +216,132 @@ final class VideoDecoder implements Runnable
 		stop = true;
 		core.wake();
 
+		if (watchdog != null)
+		{
+			watchdog.interrupt();
+			watchdog = null;
+		}
+
 		if (thread != null)
 		{
+			Thread t = thread;
+			thread = null;
 			try
 			{
-				thread.join();
+				t.join(JOIN_LIMIT_MS);
 			}
 			catch (InterruptedException ignored)
 			{
 				Thread.currentThread().interrupt();
 			}
-			thread = null;
+
+			if (t.isAlive())
+			{
+				// stuck inside the decoder: do not hang the player (and the game) with it.
+				// Releasing the codec makes the stuck call fail, and that ends the thread.
+				diag("the decoder thread did not stop, it is in " + phase);
+				final MediaCodec stuck = codec;
+				codec = null;
+				if (stuck != null)
+				{
+					Thread releaser = new Thread(new Runnable()
+					{
+						@Override
+						public void run()
+						{
+							try
+							{
+								stuck.release();
+							}
+							catch (Exception ignored)
+							{
+							}
+						}
+					}, "VideoDecoderRelease");
+					releaser.setDaemon(true);
+					releaser.start();
+				}
+				return;
+			}
 		}
 
 		releaseCodec();
+	}
+
+	private void enter(String what)
+	{
+		phase = what;
+		nativeSinceNs = System.nanoTime();
+	}
+
+	private void leave()
+	{
+		nativeSinceNs = 0;
+	}
+
+	private void releaseBuffer(int index, boolean render)
+	{
+		enter("releaseOutputBuffer");
+		codec.releaseOutputBuffer(index, render);
+		leave();
+	}
+
+	/** Watches for a decoder thread that is stuck in a codec or extractor call. */
+	private void watch()
+	{
+		while (!stop && !core.isClosed())
+		{
+			try
+			{
+				Thread.sleep(250);
+			}
+			catch (InterruptedException e)
+			{
+				return;
+			}
+
+			long since = nativeSinceNs;
+			if (since == 0 || recovering || System.nanoTime() - since < HANG_LIMIT_NS)
+				continue;
+
+			diag("the decoder thread is stuck in " + phase + " for "
+				+ (System.nanoTime() - since) / 1000000L + " ms (" + outputFrames + " pictures out, "
+				+ queuedInputs + " inputs queued, software decoder: " + triedSoftware + ")");
+
+			if (triedSoftware)
+			{
+				core.fail("the video decoder is stuck in " + phase);
+				return;
+			}
+
+			// releasing the codec makes the stuck call throw: the decoder thread then recovers
+			recovering = true;
+			MediaCodec stuck = codec;
+			if (stuck != null)
+			{
+				try
+				{
+					stuck.release();
+				}
+				catch (Exception ignored)
+				{
+				}
+			}
+		}
+	}
+
+	/** Replaces a codec that the watchdog found stuck (and released) with a software decoder. */
+	private void recover() throws Exception
+	{
+		diag("replacing the stuck decoder with a software decoder");
+		codec = null;
+		startSoftware();
+		decoderStartedNs = System.nanoTime();
+		outputFrames = 0;
+		renderedFrames = 0;
+		queuedInputs = 0;
+		leave();
+		recovering = false;
 	}
 
 	private void releaseCodec()
@@ -227,17 +363,50 @@ final class VideoDecoder implements Runnable
 	@Override
 	public void run()
 	{
+		diag("decoder thread started");
+		while (!stop && !core.isClosed())
+		{
+			try
+			{
+				loop();
+				return;
+			}
+			catch (Exception e)
+			{
+				if (stop || core.isClosed())
+					return;
+
+				if (recovering)
+				{
+					try
+					{
+						recover();
+						continue; // the loop starts over with a seek
+					}
+					catch (Exception second)
+					{
+						e = second;
+					}
+				}
+
+				Log.e(TAG, "video stopped: " + e);
+				core.fail("video decoding failed: " + e);
+				return;
+			}
+		}
+	}
+
+	private void loop() throws Exception
+	{
 		final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
 		int epoch = -1;            // not in sync with the player yet: the first thing is a seek
 		boolean inputEos = false;
 		boolean outputEos = false;
 		boolean seeking = false;
 		long targetUs = 0;
-		int candidate = -1;        // the newest frame at or before the target, held back
-		long candidatePts = 0;
+		long exactUs = 0;          // the time of the frame that is on screen at the target
 		long lastEndUs = 0;
 
-		try
 		{
 			while (!stop && !core.isClosed())
 			{
@@ -247,9 +416,22 @@ final class VideoDecoder implements Runnable
 					epoch = current;
 					targetUs = core.seekTargetUs();
 
+					enter("seek");
 					extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-					codec.flush(); // invalidates every buffer index, the candidate included
-					candidate = -1;
+					exactUs = findTargetFrame(targetUs);
+					leave();
+
+					// a codec that has had no input has nothing to flush, and flushing it
+					// right after start() is what some hardware decoders hang on
+					if (queuedInputs > 0)
+					{
+						enter("flush");
+						codec.flush(); // invalidates every buffer index
+						leave();
+					}
+					queuedInputs = 0;
+					if (outputFrames == 0)
+						diag("seek to " + targetUs + ", the frame there is at " + exactUs);
 					inputEos = false;
 					outputEos = false;
 					seeking = true;
@@ -266,6 +448,7 @@ final class VideoDecoder implements Runnable
 						decoderStartedNs = System.nanoTime();
 						outputFrames = 0;
 						renderedFrames = 0;
+						queuedInputs = 0;
 						epoch = -1; // everything the old decoder held is gone: seek again
 						continue;
 					}
@@ -278,6 +461,7 @@ final class VideoDecoder implements Runnable
 				}
 
 				// feed
+				enter("feed");
 				for (int i = 0; i < 4 && !inputEos; ++i)
 				{
 					int in = codec.dequeueInputBuffer(0);
@@ -294,12 +478,17 @@ final class VideoDecoder implements Runnable
 					else
 					{
 						codec.queueInputBuffer(in, 0, size, extractor.getSampleTime(), 0);
+						if (queuedInputs++ == 0 && outputFrames == 0)
+							diag("first input queued, " + size + " bytes");
 						extractor.advance();
 					}
 				}
+				leave();
 
 				// drain
+				enter("dequeueOutputBuffer");
 				int out = codec.dequeueOutputBuffer(info, 5000);
+				leave();
 				if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
 					diag("output format: " + codec.getOutputFormat());
 				if (out < 0)
@@ -317,39 +506,21 @@ final class VideoDecoder implements Runnable
 
 				if (!picture)
 				{
-					codec.releaseOutputBuffer(out, false);
+					releaseBuffer(out, false);
 				}
 				else if (seeking)
 				{
-					if (candidate >= 0 && pts > targetUs)
+					if (pts < exactUs)
 					{
-						// the candidate was the one on screen at the target
-						if (!showSeekFrame(candidate, candidatePts, epoch))
-						{
-							codec.releaseOutputBuffer(out, false);
-							candidate = -1;
-							continue;
-						}
-						candidate = -1;
-						seeking = false;
-						if (!present(out, pts, epoch))
-							continue;
-						lastEndUs = pts + frameDurationUs;
+						releaseBuffer(out, false); // before the frame at the target
 					}
-					else if (candidate < 0 && pts > targetUs)
+					else
 					{
-						// nothing before the target (it is before the first frame): this is it
+						// the frame at the target (or, if the decoder lost it, the first after it)
 						if (!showSeekFrame(out, pts, epoch))
 							continue;
 						seeking = false;
 						lastEndUs = pts + frameDurationUs;
-					}
-					else
-					{
-						if (candidate >= 0)
-							codec.releaseOutputBuffer(candidate, false);
-						candidate = out;
-						candidatePts = pts;
 					}
 				}
 				else
@@ -362,12 +533,8 @@ final class VideoDecoder implements Runnable
 				{
 					if (seeking)
 					{
-						// the target is behind the last frame: the held one is on screen
-						if (candidate >= 0 && showSeekFrame(candidate, candidatePts, epoch))
-							lastEndUs = candidatePts + frameDurationUs;
-						else
-							core.videoSeekNoFrame(epoch);
-						candidate = -1;
+						// no frame at or after the target came out
+						core.videoSeekNoFrame(epoch);
 						seeking = false;
 					}
 					core.videoEnded(epoch, lastEndUs);
@@ -375,14 +542,40 @@ final class VideoDecoder implements Runnable
 				}
 			}
 		}
-		catch (Exception e)
+	}
+
+	/**
+	 * Reads the sample times from the sync sample the extractor is at and returns the time of
+	 * the frame that is on screen at targetUs: the latest one not after it, or, if the target
+	 * is before every frame, the first. Leaves the extractor at the sync sample again.
+	 * Sample times are in presentation order per sample, but they come in decode order, so it
+	 * reads a few frames past the target to cover reordering (B-frames).
+	 */
+	private long findTargetFrame(long targetUs)
+	{
+		long first = extractor.getSampleTime();
+		if (first < 0)
+			return targetUs;
+
+		final long limit = targetUs + 10 * frameDurationUs;
+		long best = -1;
+		long min = first;
+		long t = first;
+		for (int n = 0; t >= 0 && n < 5000; ++n)
 		{
-			if (!stop && !core.isClosed())
-			{
-				Log.e(TAG, "video stopped: " + e);
-				core.fail("video decoding failed: " + e);
-			}
+			if (t <= targetUs)
+				best = Math.max(best, t);
+			else if (t > limit)
+				break;
+			min = Math.min(min, t);
+
+			if (!extractor.advance())
+				break;
+			t = extractor.getSampleTime();
 		}
+
+		extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+		return best >= 0 ? best : min;
 	}
 
 	/**
@@ -395,7 +588,7 @@ final class VideoDecoder implements Runnable
 	private boolean showSeekFrame(int index, long pts, int epoch)
 	{
 		core.videoSeekFrame(epoch, pts * 1000L);
-		codec.releaseOutputBuffer(index, true);
+		releaseBuffer(index, true);
 		noteRendered();
 		return core.awaitSeekCommit(epoch, this);
 	}
@@ -417,12 +610,12 @@ final class VideoDecoder implements Runnable
 
 		if (stop || core.epoch() != epoch)
 		{
-			codec.releaseOutputBuffer(index, false);
+			releaseBuffer(index, false);
 			return false;
 		}
 
 		boolean late = core.clockUs() - pts > frameDurationUs;
-		codec.releaseOutputBuffer(index, !late);
+		releaseBuffer(index, !late);
 		if (!late)
 			noteRendered();
 		return true;
